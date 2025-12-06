@@ -1,0 +1,86 @@
+counting:
+  alerts:
+    enabled: false
+    thresholds: {}
+  analytics:
+    enabled: false
+  anti_double_count:
+    enabled: true
+    cooldown_seconds: 3.0
+    min_distance_pixels: 50
+  classes:
+  - 2
+  - 7
+  export:
+    enabled: true
+    format: csv
+    output_dir: data/results/
+    timestamp_format: '%Y-%m-%d %H:%M:%S'
+  regions:
+  - color:
+    - 0
+    - 255
+    - 0
+    direction: any
+    name: Upper Third
+    points:
+    - - 0
+      - 720
+    - - 3840
+      - 720
+    type: line
+  - color:
+    - 255
+    - 0
+    - 0
+    direction: any
+    name: Middle Line
+    points:
+    - - 0
+      - 1080
+    - - 3840
+      - 1080
+    type: line
+  - color:
+    - 0
+    - 0
+    - 255
+    direction: any
+    name: Lower Third
+    points:
+    - - 0
+      - 1440
+    - - 3840
+      - 1440
+    type: line
+logging:
+  file: logs/traffic_counter.log
+  level: INFO
+model:
+  conf: 0.48
+  iou: 0.45
+  name: yolo11n.pt
+tracking:
+  iou_threshold: 0.1
+  max_age: 60
+  min_hits: 3
+video:
+  batch_size: 1
+  display: true
+  input_path: data/videos/1.mp4
+  output_path: data/videos/31.mp4
+visualization:
+  colors:
+    car:
+    - 0
+    - 255
+    - 0
+    truck:
+    - 255
+    - 255
+    - 0
+  show_boxes: true
+  show_conf: true
+  show_count: true
+  show_labels: true
+  show_tracks: true
