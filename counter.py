@@ -5,6 +5,7 @@ Counting logic for traffic counter - Count each vehicle ONCE total
 import logging
 from typing import Dict, Any, List, Tuple, Optional
 from collections import defaultdict
+import math
 
 from utils import get_bbox_center, is_crossing_line, point_in_polygon
 
@@ -41,6 +42,7 @@ class TrafficCounter:
         self.event_log = []  # Log of counting events
         self.time_windows = {}  # Time-windowed analytics
         self.last_alert_time = {}  # Prevent alert spam
+        self.lost_counted_tracks = {} # Buffer for lost counted tracks (for Soft ReID)
 
     def update(self, tracks: List[Dict[str, Any]], prev_tracks: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
         """
@@ -53,10 +55,14 @@ class TrafficCounter:
         Returns:
             Dictionary with count updates
         """
+        import time
+        current_time = time.time()
+        
         updates = {
             'new_counts': defaultdict(int),
             'total_counts': dict(self.counts),
-            'region_counts': {k: dict(v) for k, v in self.region_counts.items()}
+            'region_counts': {k: dict(v) for k, v in self.region_counts.items()},
+            'current_events': []  # List of events in this frame
         }
 
         # Handle first frame: prev_tracks is None or empty list
@@ -66,6 +72,39 @@ class TrafficCounter:
 
         # Create lookup for previous tracks
         prev_track_dict = {track['id']: track for track in prev_tracks}
+        curr_track_ids = set()
+        
+        # 1. Update lost tracks
+        # If a track was in prev but not in current, and it was COUNTED, add to lost list
+        for prev_id, prev_track in prev_track_dict.items():
+            prev_id_int = int(prev_id) if isinstance(prev_id, (int, str, float)) else prev_id
+            
+            # Check if track is still present
+            is_present = False
+            for t in tracks:
+                t_id = int(t['id']) if isinstance(t['id'], (int, str, float)) else t['id']
+                if t_id == prev_id_int:
+                    is_present = True
+                    break
+            
+            if not is_present:
+                # Track lost. Was it counted?
+                if prev_id_int in self.tracked_objects:
+                    # Yes, add to lost buffer
+                    counted_info = self.tracked_objects[prev_id_int] # (cls, region_idx)
+                    self.lost_counted_tracks[prev_id_int] = {
+                        'bbox': prev_track['bbox'],
+                        'class': prev_track['cls'],
+                        'counted_info': counted_info, 
+                        'timestamp': current_time
+                    }
+                    logger.debug(f"Track {prev_id_int} lost (counted). Buffered for re-ID.")
+        
+        # 2. Cleanup old lost tracks
+        timeout = self.config.get('counting', {}).get('anti_double_count', {}).get('cooldown_seconds', 3.0)
+        expired_ids = [tid for tid, data in self.lost_counted_tracks.items() if current_time - data['timestamp'] > timeout]
+        for tid in expired_ids:
+            del self.lost_counted_tracks[tid]
 
         for track in tracks:
             # Enforce integer track ID
@@ -74,6 +113,7 @@ class TrafficCounter:
             except (ValueError, TypeError):
                 track_id = track['id']
                 
+            curr_track_ids.add(track_id)
             cls = track['cls']
             cls_name = track.get('cls_name', f'class_{cls}')
 
@@ -112,6 +152,36 @@ class TrafficCounter:
                         pass
                 
                 if not found:
+                    # NEW TRACK DETECTED
+                    # 3. Soft Re-ID Check: Is this actually a lost verified track?
+                    closest_lost_id = None
+                    min_dist = float('inf')
+                    reid_threshold = 100 # pixels, could be in config
+                    
+                    for lost_id, lost_data in self.lost_counted_tracks.items():
+                        # Class verification
+                        if lost_data['class'] != cls:
+                            continue
+                            
+                        # Distance check
+                        lost_center = get_bbox_center(lost_data['bbox'])
+                        dist = math.sqrt((curr_center[0] - lost_center[0])**2 + (curr_center[1] - lost_center[1])**2)
+                        
+                        if dist < min_dist:
+                            min_dist = dist
+                            closest_lost_id = lost_id
+                    
+                    if closest_lost_id is not None and min_dist < reid_threshold:
+                        # MATCH FOUND - Merge identities
+                        logger.info(f"🔄 Soft ReID: Merged new ID {track_id} with lost ID {closest_lost_id} (dist={min_dist:.1f}px)")
+                        
+                        # Inherit counted status
+                        self.tracked_objects[track_id] = self.lost_counted_tracks[closest_lost_id]['counted_info']
+                        
+                        # Remove from lost list (it's found now)
+                        del self.lost_counted_tracks[closest_lost_id]
+                        continue
+                
                     logger.debug(f"Track {track_id} ({cls_name}): Not found in previous tracks")
                     continue
 
@@ -133,9 +203,8 @@ class TrafficCounter:
                     updates['new_counts'][cls] += 1
 
                     # Phase 2: Log counting event
-                    import time
                     event = {
-                        'timestamp': time.time(),
+                        'timestamp': current_time,
                         'track_id': track_id,
                         'class_id': cls,
                         'class_name': cls_name,
@@ -145,6 +214,7 @@ class TrafficCounter:
                         'confidence': track['conf']
                     }
                     self.event_log.append(event)
+                    updates['current_events'].append(event)
 
                     logger.info(f"✓ Counted {cls_name} (ID: {track_id}) at region '{region.get('name', region_idx)}'")
                     

@@ -3,7 +3,6 @@ import cv2
 import tempfile
 import os
 import time
-import yaml
 from pathlib import Path
 import logging
 
@@ -44,10 +43,6 @@ def main():
     # Sidebar Configuration
     st.sidebar.header("⚙️ Configuration")
     
-    # Model Config
-    conf_threshold = st.sidebar.slider("Confidence Threshold", 0.0, 1.0, 0.5, 0.05)
-    iou_threshold = st.sidebar.slider("IoU Threshold (NMS)", 0.0, 1.0, 0.45, 0.05)
-    
     # Load default config
     try:
         config = load_config('config.yaml')
@@ -55,6 +50,13 @@ def main():
         st.error(f"Could not load config.yaml: {e}")
         return
 
+    # Model Config - Default to config.yaml values
+    default_conf = config['model'].get('conf', 0.5)
+    default_iou = config['model'].get('iou', 0.45)
+    
+    conf_threshold = st.sidebar.slider("Confidence Threshold", 0.0, 1.0, default_conf, 0.01)
+    iou_threshold = st.sidebar.slider("IoU Threshold (NMS)", 0.0, 1.0, default_iou, 0.05)
+    
     # Video Source Selection
     st.header("1. Select Video Source")
     source_type = st.radio("Source", ["Sample Videos", "Upload Video"], horizontal=True)
@@ -89,9 +91,8 @@ def main():
 
     # Region Configuration
     st.header("2. Configure Counting Regions")
-    st.markdown("Adjust the Y-coordinate for the counting lines.")
     
-    with st.expander("Region Settings", expanded=True):
+    with st.expander("Region Settings", expanded=False):
         col_r1, col_r2, col_r3 = st.columns(3)
         
         # Default values from config or safe defaults
@@ -135,14 +136,33 @@ def main():
     ]
 
     # Processing Controls
-    st.header("3. Run Processing")
+    st.header("3. Live Inspection")
     run_btn = st.button("Start Counting", type="primary")
     stop_btn = st.button("Stop")
     
-    st_frame = st.empty()
+    # Initialize session state for event history
+    if 'event_history' not in st.session_state:
+        st.session_state.event_history = []
+    
+    # Layout: Split 2/3 for video, 1/3 for inspection
+    col_video, col_scan = st.columns([2, 1])
+    
+    with col_video:
+        st.subheader("Live Feed")
+        st_frame = st.empty()
+        
+    with col_scan:
+        st.subheader("👁️ Live Inspector")
+        st.caption("Traffic Control Spotlight")
+        # Initialize placeholders for single-element updates
+        inspector_placeholder = st.empty()
+        confidence_placeholder = st.empty()
+
     st_metrics = st.empty()
     
     if run_btn:
+        st.session_state.event_history = [] # Reset history on start
+        
         # Initialize components
         status_text = st.empty()
         status_text.text("Initializing model...")
@@ -160,9 +180,11 @@ def main():
                 iou_threshold=config['tracking']['iou_threshold']
             )
             
+            # Pass full config to counter for robust counting
             counter = TrafficCounter(
                 regions=regions,
-                classes=config['counting']['classes']
+                classes=config['counting']['classes'],
+                config=config
             )
             
             visualizer = TrafficVisualizer(config['visualization'])
@@ -192,16 +214,45 @@ def main():
                 )
                 
                 # Update counter
-                counter.update(tracks, prev_tracks)
+                updates = counter.update(tracks, prev_tracks)
                 import copy
                 prev_tracks = copy.deepcopy(tracks)
                 
+                # Handle Counting Events for Inspector
+                if 'current_events' in updates and updates['current_events']:
+                    for event in updates['current_events']:
+                        # Crop image
+                        bbox = event['bbox']
+                        x1, y1, x2, y2 = bbox
+                        
+                        # Clamp to frame
+                        h_frame, w_frame = frame.shape[:2]
+                        x1, y1 = max(0, x1), max(0, y1)
+                        x2, y2 = min(w_frame, x2), min(h_frame, y2)
+                        
+                        if x2 > x1 and y2 > y1:
+                            crop_img = frame[y1:y2, x1:x2].copy()
+                            # Convert to RGB
+                            crop_img = cv2.cvtColor(crop_img, cv2.COLOR_BGR2RGB)
+                            
+                            st.session_state.event_history.insert(0, {
+                                'img': crop_img,
+                                'id': event['track_id'],
+                                'class': event['class_name'],
+                                'region': event['region_name'],
+                                'conf': event['confidence']
+                            })
+                            
+                            # Keep only last 3
+                            if len(st.session_state.event_history) > 3:
+                                st.session_state.event_history.pop()
+
                 # Get stats
                 class_names = detector.model.names if detector.model else {}
                 counts = counter.get_class_names(class_names)
                 
-                # Visualize
-                # Only draw every Nth frame to save performance in Streamlit
+                # Visualize Frame
+                # Only draw every 2nd frame to save performance in Streamlit
                 if frame_count % 2 == 0:
                     vis_frame = visualizer.visualize_frame(
                         frame=frame,
@@ -215,14 +266,19 @@ def main():
                     # Convert BGR to RGB
                     vis_frame = cv2.cvtColor(vis_frame, cv2.COLOR_BGR2RGB)
                     
-                    # Display logic based on aspect ratio
+                    # Display logic
                     h, w = vis_frame.shape[:2]
-                    if h > w: # Vertical video
-                        # Limit width to avoid excessive scrolling
-                        st_frame.image(vis_frame, channels="RGB", width=700)
-                    else:
-                        st_frame.image(vis_frame, channels="RGB", use_container_width=True)
+                    st_frame.image(vis_frame, channels="RGB", use_container_width=True)
                     
+                    # Update Inspector Pane
+                    # Update Inspector Pane
+                    if st.session_state.event_history:
+                         # Show ONLY the latest event
+                        last_event = st.session_state.event_history[0] 
+                        
+                        inspector_placeholder.image(last_event['img'], caption=f"{last_event['class'].upper()} #{last_event['id']} - {last_event['region']}", use_container_width=True)
+                        confidence_placeholder.metric("Confidence", f"{last_event['conf']:.2f}")
+
                     # Update metrics
                     total = sum(counts['total'].values()) if 'total' in counts else 0
                     cars = counts['total'].get('car', 0) if 'total' in counts else 0
